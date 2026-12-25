@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Anitabi 巡礼地图作品反选 & 全量单排折叠栏
 // @namespace    https://github.com/local/anitabi-inverse-filter
-// @version      4.0.0
-// @description  基于 anitabi.cn/map 实际 Mapbox GL 图层与 IndexedDB (anitabi/data/geo2025)：反选模式下单排展示当前屏幕内所有作品图标（固定最大宽度、可左右滑动）、折叠按钮及正/反选模式开关。
+// @version      5.0.0
+// @description  基于 anitabi.cn/map 实际 Mapbox GL 图层与 IndexedDB (anitabi/data/geo2025)：正选与反选模式均实时单排展示当前屏幕内所有作品图标（固定最大宽度、可左右滑动）、折叠按钮及正/反选模式开关。
 // @author       ltype
 // @match        https://www.anitabi.cn/map*
 // @match        https://anitabi.cn/map*
@@ -19,7 +19,7 @@
     const STORAGE_KEYS = {
         inverseMode: 'anitabi_tm_inverse_mode',
         collapsed: 'anitabi_tm_bar_collapsed',
-        excludedIds: 'anitabi_tm_excluded_ids',
+        selectedIds: 'anitabi_tm_excluded_ids',
     };
 
     // 单排图标列表固定最大宽度（达到后左右滑动）
@@ -36,10 +36,10 @@
     const state = {
         inverseMode: readBool(STORAGE_KEYS.inverseMode, true),
         collapsed: readBool(STORAGE_KEYS.collapsed, false),
-        excluded: new Set(readJson(STORAGE_KEYS.excludedIds, [])),
+        selected: new Set(readJson(STORAGE_KEYS.selectedIds, [])),
         // idStr -> { id, title, color, icon }
         bangumiDB: new Map(),
-        // 从原站 DOM 捕获的真实图标 src（保留 blob: / ?plan=h160 等自定义图标）
+        // 从原站 DOM 捕获的真实图标 src
         domIconCache: new Map(),
         // key -> { key, id, color, imgSrc }
         itemMeta: new Map(),
@@ -54,6 +54,8 @@
     let isApplyingFilter = false;
     let isSyncing = false;
     let renderTimer = null;
+    let settleTimer = null;
+    let lastViewKey = '';
     let activeBox = null;
     let customListEl = null;
 
@@ -80,7 +82,7 @@
         try {
             localStorage.setItem(STORAGE_KEYS.inverseMode, String(state.inverseMode));
             localStorage.setItem(STORAGE_KEYS.collapsed, String(state.collapsed));
-            localStorage.setItem(STORAGE_KEYS.excludedIds, JSON.stringify([...state.excluded]));
+            localStorage.setItem(STORAGE_KEYS.selectedIds, JSON.stringify([...state.selected]));
         } catch {
             // ignore
         }
@@ -124,7 +126,6 @@
     // ---------- IndexedDB 读取 (anitabi -> data -> geo2025) ----------
     function indexBangumiRecord(rec, fallbackKey) {
         if (!rec || typeof rec !== 'object') return;
-        // GeoJSON Feature 兼容
         const obj = rec.properties && typeof rec.properties === 'object' ? rec.properties : rec;
         const rawId = obj.id ?? obj.aid ?? obj.bangumiId ?? obj.subjectId ?? fallbackKey;
         if (rawId === null || rawId === undefined) return;
@@ -141,8 +142,6 @@
 
     function ingestGeo2025Data(raw) {
         if (!raw) return;
-
-        // 解包常见容器结构
         let data = raw;
         if (typeof raw === 'string') {
             try {
@@ -166,16 +165,12 @@
 
         for (const container of candidates) {
             if (Array.isArray(container)) {
-                for (let i = 0; i < container.length; i++) {
-                    indexBangumiRecord(container[i]);
-                }
+                for (let i = 0; i < container.length; i++) indexBangumiRecord(container[i]);
             } else if (container && typeof container === 'object') {
                 const entries = Object.entries(container);
                 for (let i = 0; i < entries.length; i++) {
                     const [k, v] = entries[i];
-                    if (v && typeof v === 'object' && !Array.isArray(v)) {
-                        indexBangumiRecord(v, k);
-                    }
+                    if (v && typeof v === 'object' && !Array.isArray(v)) indexBangumiRecord(v, k);
                 }
             }
         }
@@ -199,16 +194,14 @@
                             return;
                         }
                         const tx = db.transaction('data', 'readonly');
-                        const store = tx.objectStore('data');
-                        const getReq = store.get('geo2025');
+                        const getReq = tx.objectStore('data').get('geo2025');
                         getReq.onerror = () => {
                             db.close();
                             resolve(false);
                         };
                         getReq.onsuccess = () => {
-                            const result = getReq.result;
-                            if (result) {
-                                ingestGeo2025Data(result);
+                            if (getReq.result) {
+                                ingestGeo2025Data(getReq.result);
                                 state.geo2025Loaded = true;
                             }
                             db.close();
@@ -225,23 +218,19 @@
         });
     }
 
-    // 同步补充 Mapbox bangumis 数据源里的元数据（id / cn / name / color）
     function syncMetaFromBangumisSource(map) {
         if (!map) return;
         try {
             const src = map.getSource('bangumis');
             const features = src?._data?.features || src?._options?.data?.features;
             if (Array.isArray(features)) {
-                for (let i = 0; i < features.length; i++) {
-                    indexBangumiRecord(features[i]);
-                }
+                for (let i = 0; i < features.length; i++) indexBangumiRecord(features[i]);
             }
         } catch {
             // ignore
         }
     }
 
-    // 从原站 DOM 列表学习真实的自定义图标 URL（例如 blob: 头像）
     function harvestDomIcons(box) {
         if (!box) return;
         box.querySelectorAll('.window-bangumi-list .window-bangumi-item').forEach((item) => {
@@ -323,9 +312,17 @@
                 border-color: #ff4d4f !important;
                 color: #fff !important;
             }
-
             .anitabi-tm-mode-btn[data-inverse="true"]:hover {
                 background: #e04345 !important;
+            }
+
+            .anitabi-tm-mode-btn[data-inverse="false"] {
+                background: #0077ff !important;
+                border-color: #0077ff !important;
+                color: #fff !important;
+            }
+            .anitabi-tm-mode-btn[data-inverse="false"]:hover {
+                background: #0066db !important;
             }
 
             .anitabi-tm-collapse-btn {
@@ -333,8 +330,11 @@
                 padding: 4px 8px !important;
             }
 
-            /* 原站列表与脚本全量列表共用同一套单排固定最大宽度 + 左右滑动样式 */
-            .window-bangumis-box[data-tm-enhanced="1"] .window-bangumi-list,
+            /* 正反选模式统一隐藏原站 6 图标限制列表，使用全量单排列表 */
+            .window-bangumis-box[data-tm-enhanced="1"] .window-bangumi-list {
+                display: none !important;
+            }
+
             .window-bangumis-box[data-tm-enhanced="1"] .anitabi-tm-all-list {
                 display: flex !important;
                 flex-wrap: nowrap !important;
@@ -352,37 +352,24 @@
                 -webkit-overflow-scrolling: touch;
             }
 
-            .window-bangumis-box[data-tm-enhanced="1"] .window-bangumi-list::-webkit-scrollbar,
             .window-bangumis-box[data-tm-enhanced="1"] .anitabi-tm-all-list::-webkit-scrollbar {
                 height: 4px;
             }
-            .window-bangumis-box[data-tm-enhanced="1"] .window-bangumi-list::-webkit-scrollbar-track,
             .window-bangumis-box[data-tm-enhanced="1"] .anitabi-tm-all-list::-webkit-scrollbar-track {
                 background: transparent;
             }
-            .window-bangumis-box[data-tm-enhanced="1"] .window-bangumi-list::-webkit-scrollbar-thumb,
             .window-bangumis-box[data-tm-enhanced="1"] .anitabi-tm-all-list::-webkit-scrollbar-thumb {
                 background: rgba(0, 0, 0, 0.26);
                 border-radius: 999px;
             }
 
-            /* 模式显隐切换：不破坏 Vue 2 对原站 .window-bangumi-list 的 DOM 管理 */
-            .window-bangumis-box[data-tm-inverse="true"] .window-bangumi-list {
-                display: none !important;
-            }
-            .window-bangumis-box[data-tm-inverse="false"] .anitabi-tm-all-list {
-                display: none !important;
-            }
-
             /* 折叠态 */
-            .window-bangumis-box[data-tm-collapsed="true"] .window-bangumi-list,
             .window-bangumis-box[data-tm-collapsed="true"] .anitabi-tm-all-list,
-            .window-bangumis-box[data-tm-collapsed="true"] .filter-clear-btn,
-            .window-bangumis-box[data-tm-collapsed="true"] .anitabi-tm-count-tag {
+            .window-bangumis-box[data-tm-collapsed="true"] .filter-clear-btn {
                 display: none !important;
             }
 
-            /* 全量列表单项样式（与原站 .window-bangumi-item 保持一致） */
+            /* 单项圆形图标 */
             .anitabi-tm-all-list .anitabi-tm-item {
                 flex: 0 0 auto !important;
                 cursor: pointer !important;
@@ -426,7 +413,6 @@
                 user-select: none;
             }
 
-            /* 数量角标 */
             .anitabi-tm-all-list .anitabi-tm-item::after {
                 content: attr(data-num);
                 position: absolute;
@@ -449,14 +435,13 @@
                 display: none;
             }
 
-            /* 被排除项样式 */
-            .anitabi-tm-all-list .anitabi-tm-item[data-tm-excluded="true"] {
+            /* 反选模式：选中 = 排除（变灰 + 红框 + 红叉） */
+            .window-bangumis-box[data-tm-inverse="true"] .anitabi-tm-item[data-tm-selected="true"] {
                 opacity: 0.45 !important;
                 filter: grayscale(85%) !important;
                 box-shadow: 0 0 0 2px #ff4d4f !important;
             }
-
-            .anitabi-tm-all-list .anitabi-tm-item[data-tm-excluded="true"]::before {
+            .window-bangumis-box[data-tm-inverse="true"] .anitabi-tm-item[data-tm-selected="true"]::before {
                 content: "×";
                 position: absolute;
                 top: -2px;
@@ -475,7 +460,17 @@
                 box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
             }
 
-            .window-bangumis-box[data-tm-inverse="true"][data-tm-has-excluded="true"] .filter-clear-btn {
+            /* 正选模式：有选中时未选中变半透明，选中项蓝框高亮 */
+            .window-bangumis-box[data-tm-inverse="false"][data-tm-has-selected="true"] .anitabi-tm-item:not([data-tm-selected="true"]) {
+                opacity: 0.4 !important;
+            }
+            .window-bangumis-box[data-tm-inverse="false"] .anitabi-tm-item[data-tm-selected="true"] {
+                opacity: 1 !important;
+                box-shadow: 0 0 0 2.5px #0077ff !important;
+            }
+
+            /* 有选中项时显示“清除筛选”按钮 */
+            .window-bangumis-box[data-tm-enhanced="1"][data-tm-has-selected="true"] .filter-clear-btn {
                 visibility: visible !important;
                 opacity: 1 !important;
                 pointer-events: auto !important;
@@ -517,14 +512,30 @@
     function bindMapEvents(map) {
         if (mapEventsBound || !map || typeof map.on !== 'function') return;
         mapEventsBound = true;
+        let lastMoveRender = 0;
+        const onViewportMove = () => {
+            if (!activeBox || state.collapsed) return;
+            const now = Date.now();
+            if (now - lastMoveRender < 120) return;
+            lastMoveRender = now;
+            renderAllList();
+        };
         const onViewportChange = () => {
-            if (state.inverseMode && activeBox && !state.collapsed) {
-                scheduleRenderAllList(140);
+            if (activeBox && !state.collapsed) {
+                scheduleRenderAllList(60);
             }
         };
+        const onDataChange = (e) => {
+            if (e && e.sourceId && !Object.prototype.hasOwnProperty.call(TARGET_LAYERS, e.sourceId) && e.sourceId !== 'points') return;
+            if (e && e.isSourceLoaded === false) return;
+            onViewportChange();
+        };
+        map.on('move', onViewportMove);
+        map.on('zoom', onViewportMove);
         map.on('moveend', onViewportChange);
         map.on('zoomend', onViewportChange);
         map.on('idle', onViewportChange);
+        map.on('sourcedata', onDataChange);
     }
 
     function findMapboxInstance() {
@@ -587,12 +598,12 @@
         return null;
     }
 
-    // ---------- 构造排除表达式并 Hook setFilter ----------
-    function buildExcludeExpr(idField) {
+    // ---------- 构造正/反选过滤表达式并 Hook setFilter ----------
+    function buildFilterExpr(idField) {
         const idNums = [];
         const fallbackColors = [];
 
-        for (const key of state.excluded) {
+        for (const key of state.selected) {
             const meta = state.itemMeta.get(key);
             const rawId = meta?.id || (/^\d+$/.test(key) ? key : null);
             if (rawId) {
@@ -604,22 +615,35 @@
             }
         }
 
-        const clauses = [];
-        if (idNums.length > 0) {
-            clauses.push(['!', ['in', ['get', idField], ['literal', idNums]]]);
-        }
-        if (fallbackColors.length > 0) {
-            clauses.push(['!', ['in', ['get', 'color'], ['literal', fallbackColors]]]);
-        }
+        if (idNums.length === 0 && fallbackColors.length === 0) return null;
 
-        if (clauses.length === 0) return null;
-        return clauses.length === 1 ? clauses[0] : ['all', ...clauses];
+        if (state.inverseMode) {
+            // 反选模式：排除选中项
+            const clauses = [];
+            if (idNums.length > 0) {
+                clauses.push(['!', ['in', ['get', idField], ['literal', idNums]]]);
+            }
+            if (fallbackColors.length > 0) {
+                clauses.push(['!', ['in', ['get', 'color'], ['literal', fallbackColors]]]);
+            }
+            return clauses.length === 1 ? clauses[0] : ['all', ...clauses];
+        } else {
+            // 正选模式：仅显示选中项
+            const clauses = [];
+            if (idNums.length > 0) {
+                clauses.push(['in', ['get', idField], ['literal', idNums]]);
+            }
+            if (fallbackColors.length > 0) {
+                clauses.push(['in', ['get', 'color'], ['literal', fallbackColors]]);
+            }
+            return clauses.length === 1 ? clauses[0] : ['any', ...clauses];
+        }
     }
 
-    function combineFilter(baseFilter, excludeExpr) {
-        if (!excludeExpr) return baseFilter ?? null;
-        if (baseFilter === null || baseFilter === undefined) return excludeExpr;
-        return ['all', baseFilter, excludeExpr];
+    function combineFilter(baseFilter, customExpr) {
+        if (!customExpr) return baseFilter ?? null;
+        if (baseFilter === null || baseFilter === undefined) return customExpr;
+        return ['all', baseFilter, customExpr];
     }
 
     function hookMapSetFilter(map) {
@@ -630,10 +654,10 @@
         map.setFilter = function (layerId, filter, options) {
             if (!isApplyingFilter && Object.prototype.hasOwnProperty.call(TARGET_LAYERS, layerId)) {
                 baseFilters.set(layerId, filter ?? null);
-                if (state.inverseMode && state.excluded.size > 0) {
-                    const excludeExpr = buildExcludeExpr(TARGET_LAYERS[layerId]);
-                    if (excludeExpr) {
-                        return originalSetFilter(layerId, combineFilter(filter ?? null, excludeExpr), options);
+                if (state.selected.size > 0) {
+                    const expr = buildFilterExpr(TARGET_LAYERS[layerId]);
+                    if (expr) {
+                        return originalSetFilter(layerId, combineFilter(filter ?? null, expr), options);
                     }
                 }
             }
@@ -653,8 +677,8 @@
                     baseFilters.set(layerId, map.getFilter(layerId) ?? null);
                 }
                 const baseFilter = baseFilters.get(layerId);
-                if (state.inverseMode && state.excluded.size > 0) {
-                    originalSetFilter(layerId, combineFilter(baseFilter, buildExcludeExpr(idField)));
+                if (state.selected.size > 0) {
+                    originalSetFilter(layerId, combineFilter(baseFilter, buildFilterExpr(idField)));
                 } else {
                     originalSetFilter(layerId, baseFilter);
                 }
@@ -667,6 +691,18 @@
     }
 
     // ---------- 查询当前屏幕内的所有作品 ----------
+    let lastQueryDebug = null;
+
+    function isCoordInBounds(bounds, geometry) {
+        if (!bounds || !geometry) return true;
+        const coords = geometry.coordinates;
+        if (!Array.isArray(coords) || coords.length < 2) return true;
+        if (typeof coords[0] === 'number' && typeof coords[1] === 'number') {
+            return bounds.contains([coords[0], coords[1]]);
+        }
+        return true;
+    }
+
     function queryViewportBangumis() {
         const map = findMapboxInstance();
         if (!map) return [];
@@ -674,80 +710,128 @@
         syncMetaFromBangumisSource(map);
         if (activeBox) harvestDomIcons(activeBox);
 
-        const activeLayers = Object.keys(TARGET_LAYERS).filter((id) => {
+        const pointLayers = ['bangumi-point', 'bangumi-points-theme', 'points-image'].filter((id) => {
             try {
                 return Boolean(map.getLayer(id));
             } catch {
                 return false;
             }
         });
-        if (activeLayers.length === 0) return [];
+        const hasBangumisLayer = (() => {
+            try {
+                return Boolean(map.getLayer('bangumis'));
+            } catch {
+                return false;
+            }
+        })();
 
-        // 按 pid 去重计数（避免同一地标在多个图层重复统计）
-        const counts = new Map(); // idStr -> { id, count, color }
+        const bounds = (() => {
+            try {
+                return map.getBounds();
+            } catch {
+                return null;
+            }
+        })();
+
+        const counts = new Map();
         const seenPids = new Set();
+        let rawPointCount = 0;
+        let inBoundsCount = 0;
 
-        let features = [];
-        try {
-            features = map.queryRenderedFeatures({ layers: activeLayers }) || [];
-        } catch {
-            features = [];
-        }
+        if (pointLayers.length > 0) {
+            let features = [];
+            try {
+                features = map.queryRenderedFeatures({ layers: pointLayers }) || [];
+            } catch {
+                features = [];
+            }
+            rawPointCount = features.length;
 
-        for (let i = 0; i < features.length; i++) {
-            const f = features[i];
-            const props = f?.properties;
-            if (!props) continue;
+            for (let i = 0; i < features.length; i++) {
+                const f = features[i];
+                const props = f?.properties;
+                if (!props) continue;
+                if (!isCoordInBounds(bounds, f.geometry)) continue;
+                inBoundsCount += 1;
 
-            const layerId = f.layer?.id;
-            const rawId = layerId === 'bangumis' ? props.id : (props.aid ?? props.id);
-            if (rawId === null || rawId === undefined) continue;
-            const id = String(rawId);
-            if (!/^\d+$/.test(id)) continue;
+                const rawId = props.aid ?? props.id;
+                if (rawId === null || rawId === undefined) continue;
+                const id = String(rawId);
+                if (!/^\d+$/.test(id)) continue;
 
-            const pid = props.pid ? String(props.pid) : null;
-            const entry = counts.get(id) || { id, count: 0, color: '' };
-
-            if (layerId !== 'bangumis') {
+                const pid = props.pid ? String(props.pid) : null;
                 if (pid) {
-                    if (!seenPids.has(pid)) {
-                        seenPids.add(pid);
-                        entry.count += 1;
-                    }
-                } else {
-                    entry.count += 1;
+                    if (seenPids.has(pid)) continue;
+                    seenPids.add(pid);
                 }
+
+                const entry = counts.get(id) || { id, count: 0, color: '' };
+                entry.count += 1;
+                if (!entry.color && props.color) entry.color = rgbToHex(props.color);
+                counts.set(id, entry);
             }
-            if (!entry.color && props.color) {
-                entry.color = rgbToHex(props.color);
-            }
-            counts.set(id, entry);
         }
 
-        // 把已经排除（隐藏）的作品也保留在列表里（num=0），方便随时点击取消隐藏！
-        for (const key of state.excluded) {
+        // 低缩放级别下兜底读取 bangumis 图层
+        if (counts.size === 0 && hasBangumisLayer) {
+            let bFeatures = [];
+            try {
+                bFeatures = map.queryRenderedFeatures({ layers: ['bangumis'] }) || [];
+            } catch {
+                bFeatures = [];
+            }
+            for (let i = 0; i < bFeatures.length; i++) {
+                const f = bFeatures[i];
+                const props = f?.properties;
+                if (!props) continue;
+                if (!isCoordInBounds(bounds, f.geometry)) continue;
+
+                const rawId = props.id ?? props.aid;
+                if (rawId === null || rawId === undefined) continue;
+                const id = String(rawId);
+                if (!/^\d+$/.test(id)) continue;
+
+                const entry = counts.get(id) || { id, count: 0, color: '' };
+                entry.count = Math.max(entry.count, 1);
+                if (!entry.color && props.color) entry.color = rgbToHex(props.color);
+                counts.set(id, entry);
+            }
+        }
+
+        // 保留已选中的作品（即使当前视野为 0），方便随时取消选择
+        for (const key of state.selected) {
             if (/^\d+$/.test(key) && !counts.has(key)) {
                 const db = state.bangumiDB.get(key);
                 counts.set(key, { id: key, count: 0, color: db?.color || '#444' });
             }
         }
 
-        // 排序：当前屏幕内点位数量从多到少，数量相同按 ID 升序；已排除但为 0 的放最后
-        return [...counts.values()].sort((a, b) => {
-            if (b.count !== a.count) return b.count - a.count;
-            return Number(a.id) - Number(b.id);
-        });
+        const result = [...counts.values()]
+            .filter((x) => x.count > 0 || state.selected.has(x.id))
+            .sort((a, b) => {
+                if (b.count !== a.count) return b.count - a.count;
+                return Number(a.id) - Number(b.id);
+            });
+
+        lastQueryDebug = {
+            pointLayers,
+            rawPointCount,
+            inBoundsCount,
+            resultCount: result.length,
+            zoom: map.getZoom?.(),
+        };
+
+        return result;
     }
 
-    // ---------- 渲染全量单排列表 ----------
+    // ---------- 渲染全量单排列表（正反选通用） ----------
     function renderAllList() {
-        if (!activeBox || !customListEl || !state.inverseMode || state.collapsed) return;
+        if (!activeBox || !customListEl || state.collapsed) return;
 
         const list = queryViewportBangumis();
         const prevScrollLeft = customListEl.scrollLeft;
 
-        // 构造签名：列表未变化时不重建 DOM，避免闪烁和卡顿
-        const sig = list.map((x) => `${x.id}:${x.count}:${state.excluded.has(x.id) ? 1 : 0}`).join(',');
+        const sig = list.map((x) => `${x.id}:${x.count}:${state.selected.has(x.id) ? 1 : 0}`).join(',');
         if (customListEl.dataset.tmSig === sig) return;
         customListEl.dataset.tmSig = sig;
 
@@ -770,8 +854,8 @@
             el.style.setProperty('--bangumi-color', color);
             el.title = `${title}（ID: ${id}，当前视野 ${count} 个点）`;
 
-            if (state.excluded.has(id)) {
-                el.setAttribute('data-tm-excluded', 'true');
+            if (state.selected.has(id)) {
+                el.setAttribute('data-tm-selected', 'true');
             }
 
             const img = document.createElement('img');
@@ -799,10 +883,10 @@
 
         customListEl.innerHTML = '';
         customListEl.appendChild(frag);
-        customListEl.scrollLeft = prevScrollLeft;
+        customListEl.scrollLeft = Math.min(prevScrollLeft, Math.max(0, customListEl.scrollWidth - customListEl.clientWidth));
     }
 
-    function scheduleRenderAllList(delay = 140) {
+    function scheduleRenderAllList(delay = 100) {
         if (renderTimer) clearTimeout(renderTimer);
         renderTimer = setTimeout(() => {
             renderTimer = null;
@@ -817,14 +901,14 @@
         try {
             setAttrIfChanged(box, 'data-tm-inverse', String(state.inverseMode));
             setAttrIfChanged(box, 'data-tm-collapsed', String(state.collapsed));
-            setAttrIfChanged(box, 'data-tm-has-excluded', String(state.inverseMode && state.excluded.size > 0));
+            setAttrIfChanged(box, 'data-tm-has-selected', String(state.selected.size > 0));
 
             const modeBtn = box.querySelector('.anitabi-tm-mode-btn');
             if (modeBtn) {
                 const nextText = state.inverseMode ? '反选' : '正选';
                 const nextTitle = state.inverseMode
-                    ? '当前：反选模式（显示当前视野所有作品，点击隐藏）。点击切换回原站正选模式。'
-                    : '当前：正选模式（原站默认）。点击切换为全量反选模式。';
+                    ? '当前：反选模式（点击作品图标隐藏该作品）。点击切换为正选模式。'
+                    : '当前：正选模式（点击作品图标仅显示该作品）。点击切换为反选模式。';
                 setAttrIfChanged(modeBtn, 'data-inverse', String(state.inverseMode));
                 if (modeBtn.textContent !== nextText) modeBtn.textContent = nextText;
                 if (modeBtn.title !== nextTitle) modeBtn.title = nextTitle;
@@ -832,7 +916,7 @@
 
             const collapseBtn = box.querySelector('.anitabi-tm-collapse-btn');
             if (collapseBtn) {
-                const count = state.inverseMode ? state.excluded.size : 0;
+                const count = state.selected.size;
                 const nextText = state.collapsed
                     ? (count > 0 ? `▸ ${count}` : '▸')
                     : '◂';
@@ -868,8 +952,6 @@
 
         if (box.dataset.tmEnhanced === '1') {
             customListEl = box.querySelector('.anitabi-tm-all-list');
-            const nativeList = box.querySelector('.window-bangumi-list');
-            if (nativeList) bindWheelHorizontal(nativeList);
             return;
         }
         box.dataset.tmEnhanced = '1';
@@ -887,33 +969,12 @@
             e.preventDefault();
             e.stopPropagation();
 
-            const nextMode = !state.inverseMode;
-            if (nextMode) {
-                harvestDomIcons(box);
-                const selectedNow = box.querySelectorAll('.window-bangumi-list .window-bangumi-item[data-selected="true"]');
-                selectedNow.forEach((el) => {
-                    const img = el.querySelector('img');
-                    const id = extractBangumiIdFromUrl(img?.currentSrc || img?.getAttribute('src') || '');
-                    if (id) state.excluded.add(id);
-                });
-                const clearBtn = box.querySelector('.filter-clear-btn');
-                if (clearBtn && selectedNow.length > 0) {
-                    clearBtn.dataset.tmBypass = '1';
-                    clearBtn.click();
-                    delete clearBtn.dataset.tmBypass;
-                }
-            } else {
-                state.excluded.clear();
-            }
-
-            state.inverseMode = nextMode;
+            state.inverseMode = !state.inverseMode;
             saveState();
             syncBoxUI(box);
             applyMapFilter();
-            if (state.inverseMode) {
-                if (customListEl) customListEl.dataset.tmSig = '';
-                renderAllList();
-            }
+            if (customListEl) customListEl.dataset.tmSig = '';
+            renderAllList();
         });
 
         const collapseBtn = document.createElement('button');
@@ -925,16 +986,14 @@
             state.collapsed = !state.collapsed;
             saveState();
             syncBoxUI(box);
-            if (!state.collapsed && state.inverseMode) {
-                renderAllList();
-            }
+            if (!state.collapsed) renderAllList();
         });
 
         controls.appendChild(modeBtn);
         controls.appendChild(collapseBtn);
         box.insertBefore(controls, box.firstChild);
 
-        // 2. 创建脚本专用全量单排列表（放在原生列表旁边，不破坏 Vue 2 DOM）
+        // 2. 创建全量单排列表（正反选通用）
         customListEl = document.createElement('div');
         customListEl.className = 'anitabi-tm-all-list';
         bindWheelHorizontal(customListEl);
@@ -948,12 +1007,12 @@
             const id = item.dataset.id;
             if (!id) return;
 
-            if (state.excluded.has(id)) {
-                state.excluded.delete(id);
-                item.removeAttribute('data-tm-excluded');
+            if (state.selected.has(id)) {
+                state.selected.delete(id);
+                item.removeAttribute('data-tm-selected');
             } else {
-                state.excluded.add(id);
-                item.setAttribute('data-tm-excluded', 'true');
+                state.selected.add(id);
+                item.setAttribute('data-tm-selected', 'true');
             }
             saveState();
             syncBoxUI(box);
@@ -962,25 +1021,32 @@
 
         const nativeList = box.querySelector('.window-bangumi-list');
         if (nativeList) {
-            bindWheelHorizontal(nativeList);
             nativeList.insertAdjacentElement('afterend', customListEl);
+            const nativeListObserver = new MutationObserver(() => {
+                if (!state.collapsed) scheduleRenderAllList(40);
+            });
+            nativeListObserver.observe(nativeList, {
+                childList: true,
+                subtree: true,
+                attributes: true,
+                attributeFilter: ['data-num', 'data-selected', 'src'],
+            });
         } else {
             box.appendChild(customListEl);
         }
 
-        // 3. 反选模式下接管“清除筛选”按钮
+        // 3. 接管“清除筛选”按钮
         box.addEventListener(
             'click',
             (e) => {
-                if (!state.inverseMode) return;
                 const clearBtn = e.target.closest('.filter-clear-btn');
-                if (!clearBtn || clearBtn.dataset.tmBypass === '1') return;
+                if (!clearBtn) return;
 
                 e.preventDefault();
                 e.stopPropagation();
                 e.stopImmediatePropagation();
 
-                state.excluded.clear();
+                state.selected.clear();
                 saveState();
                 syncBoxUI(box);
                 applyMapFilter();
@@ -992,33 +1058,54 @@
 
         syncBoxUI(box);
         applyMapFilter();
-        if (state.inverseMode) {
-            renderAllList();
-        }
+        renderAllList();
     }
 
-    // ---------- 启动 ----------
+    // ---------- 启动与轻量视野检测 ----------
     loadGeo2025FromIndexedDB().then(() => {
-        if (activeBox && state.inverseMode && customListEl) {
+        if (activeBox && customListEl) {
             customListEl.dataset.tmSig = '';
             renderAllList();
         }
     });
 
-    function tick() {
-        const box = document.querySelector('.window-bangumis-box');
-        if (box) enhanceBox(box);
-        if (!mapHooked) {
-            const map = findMapboxInstance();
-            if (map && state.inverseMode) {
-                applyMapFilter();
-                renderAllList();
-            }
+    function getMapViewKey(map) {
+        if (!map || typeof map.getCenter !== 'function') return '';
+        try {
+            const c = map.getCenter();
+            const z = map.getZoom?.() ?? 0;
+            return `${c.lng.toFixed(4)},${c.lat.toFixed(4)},${z.toFixed(2)}`;
+        } catch {
+            return '';
         }
     }
 
-    setTimeout(tick, 400);
-    setInterval(tick, 1000);
+    function tick() {
+        const box = document.querySelector('.window-bangumis-box');
+        if (box) enhanceBox(box);
+
+        const map = findMapboxInstance();
+        if (!map) return;
+
+        if (!mapEventsBound) bindMapEvents(map);
+        if (state.collapsed || !customListEl) return;
+
+        const viewKey = getMapViewKey(map);
+        if (viewKey && viewKey !== lastViewKey) {
+            lastViewKey = viewKey;
+            scheduleRenderAllList(80);
+            if (settleTimer) clearTimeout(settleTimer);
+            settleTimer = setTimeout(() => {
+                settleTimer = null;
+                if (!state.collapsed) renderAllList();
+            }, 450);
+        } else if (customListEl.childElementCount === 0) {
+            renderAllList();
+        }
+    }
+
+    setTimeout(tick, 300);
+    setInterval(tick, 350);
 
     // 调试助手
     window.__anitabiTM = {
@@ -1028,12 +1115,14 @@
         renderAllList,
         inspect() {
             const map = findMapboxInstance();
-            console.log('[Anitabi TM v4]', {
+            console.log('[Anitabi TM v5]', {
                 mapHooked,
+                inverseMode: state.inverseMode,
                 geo2025Loaded: state.geo2025Loaded,
                 bangumiDBSize: state.bangumiDB.size,
                 viewportBangumiCount: queryViewportBangumis().length,
-                excluded: [...state.excluded],
+                lastQueryDebug,
+                selected: [...state.selected],
                 layerFilters: Object.fromEntries(
                     Object.keys(TARGET_LAYERS).map((id) => [id, map?.getLayer(id) ? map.getFilter(id) : 'missing'])
                 ),
