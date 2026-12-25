@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Anitabi 巡礼地图作品反选 & 全量单排折叠栏
 // @namespace    https://github.com/local/anitabi-inverse-filter
-// @version      5.0.0
+// @version      5.4.0
 // @description  基于 anitabi.cn/map 实际 Mapbox GL 图层与 IndexedDB (anitabi/data/geo2025)：正选与反选模式均实时单排展示当前屏幕内所有作品图标（固定最大宽度、可左右滑动）、折叠按钮及正/反选模式开关。
 // @author       ltype
 // @match        https://www.anitabi.cn/map*
@@ -335,6 +335,16 @@
                 display: none !important;
             }
 
+            /* 外层包裹用于承载叠在列表上的悬浮滚动条（仿 iOS Safari） */
+            .window-bangumis-box[data-tm-enhanced="1"] .anitabi-tm-list-wrap {
+                position: relative !important;
+                display: flex !important;
+                flex: 0 1 auto !important;
+                min-width: 0 !important;
+                max-width: ${LIST_MAX_WIDTH} !important;
+                pointer-events: auto !important;
+            }
+
             .window-bangumis-box[data-tm-enhanced="1"] .anitabi-tm-all-list {
                 display: flex !important;
                 flex-wrap: nowrap !important;
@@ -342,28 +352,69 @@
                 gap: 4px !important;
                 overflow-x: auto !important;
                 overflow-y: hidden !important;
-                max-width: ${LIST_MAX_WIDTH} !important;
-                flex: 0 1 auto !important;
+                width: 100% !important;
+                max-width: 100% !important;
+                flex: 1 1 auto !important;
                 pointer-events: auto !important;
-                padding: 4px 2px 5px !important;
+                padding: 4px 2px !important;
                 box-sizing: border-box !important;
-                scrollbar-width: thin;
-                scrollbar-color: rgba(0, 0, 0, 0.28) transparent;
+                scrollbar-width: none !important;
+                -ms-overflow-style: none !important;
                 -webkit-overflow-scrolling: touch;
             }
 
             .window-bangumis-box[data-tm-enhanced="1"] .anitabi-tm-all-list::-webkit-scrollbar {
+                display: none !important;
+                width: 0 !important;
+                height: 0 !important;
+            }
+
+            /* 悬浮叠加滚动条（不占高度，可点击轨道/拖动滑块） */
+            .anitabi-tm-overlay-bar {
+                position: absolute;
+                left: 2px;
+                right: 2px;
+                bottom: 0;
+                height: 12px;
+                display: flex;
+                align-items: flex-end;
+                pointer-events: none;
+                z-index: 5;
+                opacity: 0;
+                transition: opacity 0.2s ease;
+                cursor: pointer;
+                touch-action: none;
+            }
+            .anitabi-tm-overlay-bar[data-scrollable="true"] {
+                pointer-events: auto;
+            }
+            .anitabi-tm-list-wrap:hover .anitabi-tm-overlay-bar[data-scrollable="true"],
+            .anitabi-tm-overlay-bar[data-scrolling="true"][data-scrollable="true"],
+            .anitabi-tm-overlay-bar[data-dragging="true"] {
+                opacity: 1;
+            }
+            .anitabi-tm-overlay-thumb {
+                position: absolute;
+                bottom: 1px;
+                left: 0;
                 height: 4px;
-            }
-            .window-bangumis-box[data-tm-enhanced="1"] .anitabi-tm-all-list::-webkit-scrollbar-track {
-                background: transparent;
-            }
-            .window-bangumis-box[data-tm-enhanced="1"] .anitabi-tm-all-list::-webkit-scrollbar-thumb {
-                background: rgba(0, 0, 0, 0.26);
                 border-radius: 999px;
+                background: rgba(0, 0, 0, 0.4);
+                transition: height 0.12s ease, background 0.12s ease;
+                will-change: transform, width;
+                cursor: grab;
+            }
+            .anitabi-tm-overlay-bar:hover .anitabi-tm-overlay-thumb,
+            .anitabi-tm-overlay-bar[data-dragging="true"] .anitabi-tm-overlay-thumb {
+                height: 6px;
+                background: rgba(0, 0, 0, 0.62);
+            }
+            .anitabi-tm-overlay-bar[data-dragging="true"] .anitabi-tm-overlay-thumb {
+                cursor: grabbing;
             }
 
             /* 折叠态 */
+            .window-bangumis-box[data-tm-collapsed="true"] .anitabi-tm-list-wrap,
             .window-bangumis-box[data-tm-collapsed="true"] .anitabi-tm-all-list,
             .window-bangumis-box[data-tm-collapsed="true"] .filter-clear-btn {
                 display: none !important;
@@ -460,9 +511,10 @@
                 box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
             }
 
-            /* 正选模式：有选中时未选中变半透明，选中项蓝框高亮 */
+            /* 正选模式：有选中时未选中变半透明+微灰，选中项蓝框高亮（与反选模式一致的视觉反馈） */
             .window-bangumis-box[data-tm-inverse="false"][data-tm-has-selected="true"] .anitabi-tm-item:not([data-tm-selected="true"]) {
-                opacity: 0.4 !important;
+                opacity: 0.42 !important;
+                filter: grayscale(65%) !important;
             }
             .window-bangumis-box[data-tm-inverse="false"] .anitabi-tm-item[data-tm-selected="true"] {
                 opacity: 1 !important;
@@ -480,6 +532,48 @@
                 flex: 0 0 auto !important;
                 white-space: nowrap !important;
                 cursor: pointer !important;
+            }
+
+            /* 手机端自适应：图标列表占满剩余全部宽度，不挤压正反选、折叠、清除筛选按钮 */
+            @media (max-width: 640px) {
+                .window-bangumis-box[data-tm-enhanced="1"] {
+                    width: calc(100vw - 12px) !important;
+                    max-width: calc(100vw - 12px) !important;
+                    padding-left: 6px !important;
+                    padding-right: 6px !important;
+                    gap: 4px !important;
+                }
+
+                .window-bangumis-box[data-tm-enhanced="1"] .anitabi-tm-controls {
+                    flex: 0 0 auto !important;
+                    gap: 3px !important;
+                }
+
+                .window-bangumis-box[data-tm-enhanced="1"] .anitabi-tm-btn {
+                    height: 28px !important;
+                    padding: 3px 8px !important;
+                    font-size: 11px !important;
+                }
+
+                .window-bangumis-box[data-tm-enhanced="1"] .anitabi-tm-collapse-btn {
+                    min-width: 26px !important;
+                    padding: 3px 6px !important;
+                }
+
+                .window-bangumis-box[data-tm-enhanced="1"] .anitabi-tm-list-wrap {
+                    flex: 1 1 0% !important;
+                    min-width: 0 !important;
+                    max-width: 100% !important;
+                }
+
+                .window-bangumis-box[data-tm-enhanced="1"] .anitabi-tm-all-list .anitabi-tm-item {
+                    --size: 36px;
+                }
+
+                .window-bangumis-box[data-tm-enhanced="1"] .filter-clear-btn {
+                    flex: 0 0 auto !important;
+                    flex-shrink: 0 !important;
+                }
             }
         `;
         document.head.appendChild(style);
@@ -738,38 +832,58 @@
         let rawPointCount = 0;
         let inBoundsCount = 0;
 
-        if (pointLayers.length > 0) {
-            let features = [];
+        // 正选且有选中项时，Mapbox 图层过滤会把其他作品从 queryRenderedFeatures 里剔除；
+        // 改用 querySourceFeatures 读取已加载瓦片里的全部点位（不受图层 filter 影响），让未选中作品保持半透明显示
+        const needUnfilteredSource = !state.inverseMode && state.selected.size > 0;
+        let features = [];
+        if (needUnfilteredSource) {
+            const pointSources = ['points', 'bangumi-points-theme', 'points-image'].filter((s) => {
+                try {
+                    return Boolean(map.getSource(s));
+                } catch {
+                    return false;
+                }
+            });
+            for (let s = 0; s < pointSources.length; s++) {
+                try {
+                    const sf = map.querySourceFeatures(pointSources[s]) || [];
+                    for (let k = 0; k < sf.length; k++) features.push(sf[k]);
+                } catch {
+                    // ignore
+                }
+            }
+        } else if (pointLayers.length > 0) {
             try {
                 features = map.queryRenderedFeatures({ layers: pointLayers }) || [];
             } catch {
                 features = [];
             }
-            rawPointCount = features.length;
+        }
 
-            for (let i = 0; i < features.length; i++) {
-                const f = features[i];
-                const props = f?.properties;
-                if (!props) continue;
-                if (!isCoordInBounds(bounds, f.geometry)) continue;
-                inBoundsCount += 1;
+        rawPointCount = features.length;
 
-                const rawId = props.aid ?? props.id;
-                if (rawId === null || rawId === undefined) continue;
-                const id = String(rawId);
-                if (!/^\d+$/.test(id)) continue;
+        for (let i = 0; i < features.length; i++) {
+            const f = features[i];
+            const props = f?.properties;
+            if (!props) continue;
+            if (!isCoordInBounds(bounds, f.geometry)) continue;
+            inBoundsCount += 1;
 
-                const pid = props.pid ? String(props.pid) : null;
-                if (pid) {
-                    if (seenPids.has(pid)) continue;
-                    seenPids.add(pid);
-                }
+            const rawId = props.aid ?? props.id;
+            if (rawId === null || rawId === undefined) continue;
+            const id = String(rawId);
+            if (!/^\d+$/.test(id)) continue;
 
-                const entry = counts.get(id) || { id, count: 0, color: '' };
-                entry.count += 1;
-                if (!entry.color && props.color) entry.color = rgbToHex(props.color);
-                counts.set(id, entry);
+            const pid = props.pid ? String(props.pid) : null;
+            if (pid) {
+                if (seenPids.has(pid)) continue;
+                seenPids.add(pid);
             }
+
+            const entry = counts.get(id) || { id, count: 0, color: '' };
+            entry.count += 1;
+            if (!entry.color && props.color) entry.color = rgbToHex(props.color);
+            counts.set(id, entry);
         }
 
         // 低缩放级别下兜底读取 bangumis 图层
@@ -884,6 +998,7 @@
         customListEl.innerHTML = '';
         customListEl.appendChild(frag);
         customListEl.scrollLeft = Math.min(prevScrollLeft, Math.max(0, customListEl.scrollWidth - customListEl.clientWidth));
+        customListEl.__tmUpdateOverlay?.(false);
     }
 
     function scheduleRenderAllList(delay = 100) {
@@ -993,10 +1108,101 @@
         controls.appendChild(collapseBtn);
         box.insertBefore(controls, box.firstChild);
 
-        // 2. 创建全量单排列表（正反选通用）
+        // 2. 创建全量单排列表（外包一层以实现叠在列表上的悬浮滚动条）
+        const listWrap = document.createElement('div');
+        listWrap.className = 'anitabi-tm-list-wrap';
+
         customListEl = document.createElement('div');
         customListEl.className = 'anitabi-tm-all-list';
         bindWheelHorizontal(customListEl);
+
+        const overlayBar = document.createElement('div');
+        overlayBar.className = 'anitabi-tm-overlay-bar';
+        const overlayThumb = document.createElement('div');
+        overlayThumb.className = 'anitabi-tm-overlay-thumb';
+        overlayBar.appendChild(overlayThumb);
+
+        let hideScrollTimer = null;
+        const updateOverlayThumb = (show = false) => {
+            const { scrollLeft, scrollWidth, clientWidth } = customListEl;
+            const scrollable = scrollWidth > clientWidth + 1;
+            overlayBar.setAttribute('data-scrollable', String(scrollable));
+            if (!scrollable) return;
+
+            const trackW = Math.max(1, overlayBar.clientWidth || clientWidth - 4);
+            const thumbW = Math.max(24, (clientWidth / scrollWidth) * trackW);
+            const maxScroll = Math.max(1, scrollWidth - clientWidth);
+            const x = (scrollLeft / maxScroll) * (trackW - thumbW);
+            overlayThumb.style.width = `${thumbW}px`;
+            overlayThumb.style.transform = `translateX(${x}px)`;
+
+            if (show) {
+                overlayBar.setAttribute('data-scrolling', 'true');
+                if (hideScrollTimer) clearTimeout(hideScrollTimer);
+                hideScrollTimer = setTimeout(() => {
+                    overlayBar.removeAttribute('data-scrolling');
+                }, 650);
+            }
+        };
+
+        // 支持拖动滑块 & 点击轨道跳转
+        let dragState = null;
+        overlayBar.addEventListener('pointerdown', (e) => {
+            const { scrollWidth, clientWidth } = customListEl;
+            if (scrollWidth <= clientWidth + 1) return;
+            e.preventDefault();
+            e.stopPropagation();
+
+            const barRect = overlayBar.getBoundingClientRect();
+            const trackW = Math.max(1, barRect.width);
+            const thumbW = Math.max(24, (clientWidth / scrollWidth) * trackW);
+            const maxScroll = Math.max(1, scrollWidth - clientWidth);
+            const maxX = Math.max(1, trackW - thumbW);
+
+            if (e.target !== overlayThumb) {
+                // 点击轨道：将滑块中心跳转到点击位置
+                const clickX = e.clientX - barRect.left - thumbW / 2;
+                const clampedX = Math.max(0, Math.min(maxX, clickX));
+                customListEl.scrollLeft = (clampedX / maxX) * maxScroll;
+            }
+
+            dragState = {
+                startX: e.clientX,
+                startScrollLeft: customListEl.scrollLeft,
+                ratio: maxScroll / maxX,
+                pointerId: e.pointerId,
+            };
+            overlayBar.setAttribute('data-dragging', 'true');
+            overlayBar.setPointerCapture?.(e.pointerId);
+        });
+
+        overlayBar.addEventListener('pointermove', (e) => {
+            if (!dragState || e.pointerId !== dragState.pointerId) return;
+            e.preventDefault();
+            const dx = e.clientX - dragState.startX;
+            customListEl.scrollLeft = dragState.startScrollLeft + dx * dragState.ratio;
+        });
+
+        const endDrag = (e) => {
+            if (!dragState || (e && e.pointerId !== dragState.pointerId)) return;
+            overlayBar.removeAttribute('data-dragging');
+            try {
+                overlayBar.releasePointerCapture?.(dragState.pointerId);
+            } catch {
+                // ignore
+            }
+            dragState = null;
+            updateOverlayThumb(true);
+        };
+        overlayBar.addEventListener('pointerup', endDrag);
+        overlayBar.addEventListener('pointercancel', endDrag);
+
+        customListEl.addEventListener('scroll', () => updateOverlayThumb(true), { passive: true });
+        listWrap.addEventListener('mouseenter', () => updateOverlayThumb(false));
+        customListEl.__tmUpdateOverlay = updateOverlayThumb;
+
+        listWrap.appendChild(customListEl);
+        listWrap.appendChild(overlayBar);
 
         customListEl.addEventListener('click', (e) => {
             const item = e.target.closest('.anitabi-tm-item');
@@ -1021,7 +1227,7 @@
 
         const nativeList = box.querySelector('.window-bangumi-list');
         if (nativeList) {
-            nativeList.insertAdjacentElement('afterend', customListEl);
+            nativeList.insertAdjacentElement('afterend', listWrap);
             const nativeListObserver = new MutationObserver(() => {
                 if (!state.collapsed) scheduleRenderAllList(40);
             });
@@ -1032,7 +1238,7 @@
                 attributeFilter: ['data-num', 'data-selected', 'src'],
             });
         } else {
-            box.appendChild(customListEl);
+            box.appendChild(listWrap);
         }
 
         // 3. 接管“清除筛选”按钮
